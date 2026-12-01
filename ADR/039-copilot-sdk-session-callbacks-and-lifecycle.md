@@ -5,7 +5,7 @@
 
 ## Context
 
-多个应用直接使用 `@github/copilot-sdk`，各自负责 client 启动、session 创建/恢复、权限审批、MCP OAuth 和 turn 取消。审查发现两类实现风险：
+多个应用直接使用 `@microsoft/copilot-sdk`，各自负责 client 启动、session 创建/恢复、权限审批、MCP OAuth 和 turn 取消。审查发现两类实现风险：
 
 1. 通过修改 `CopilotClient.prototype` 注入缺省权限回调，把单个应用的权限行为施加到同一进程中的所有 SDK client；这种隐式全局副作用难以组合、测试和追踪。
 2. `client.start()` 尚未完成时，服务关闭可能先清空 `starting` 或返回；原启动 Promise 随后仍能把客户端写回服务对象，造成关闭后 runtime 被重新挂起。会话恢复错误若用宽泛的 `does not exist` / `has been deleted` 匹配，也可能把 model/provider 配置问题误判为历史缺失。

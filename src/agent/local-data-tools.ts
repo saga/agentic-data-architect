@@ -4,7 +4,7 @@
  * Copilot、CodeBuddy 等 Runtime 复用这套 Workbench tool implementation；暴露 catalog、register、describe、sample、profile、query、transform、export、explain、reconcile 等本地分析操作。
  * Agent 不直接拿到 DuckDB 文件路径，也没有 ATTACH / COPY / INSTALL / LOAD 能力。
  */
-import { defineTool } from '@github/copilot-sdk';
+import { defineTool } from '@microsoft/copilot-sdk';
 import fs from 'node:fs/promises';
 import pathModule from 'node:path';
 import * as z from 'zod';
