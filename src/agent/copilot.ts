@@ -4,7 +4,7 @@
  * 这里负责 Copilot SDK 生命周期、Session 创建/恢复、自动技能发现、MCP/工具配置、流式事件和取消。
  * Investigation 的业务状态仍由 workflow / investigation 层负责持久化。
  */
-import { CopilotClient, ToolSet, type PermissionRequest } from '@microsoft/copilot-sdk';
+import { CopilotClient, RuntimeConnection, ToolSet, type PermissionRequest } from '@microsoft/copilot-sdk';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -71,9 +71,9 @@ export async function getClient(): Promise<CopilotClient> {
       // This app is intentionally a single-user local productivity tool, so use
       // the CLI-like runtime and its ambient Copilot skills/MCPs. Do not reuse
       // this mode unchanged for a shared multi-user server.
-      mode: 'copilot-cli',
-      baseDirectory: copilotBaseDirectory,
-      ...(config.githubToken ? { gitHubToken: config.githubToken, useLoggedInUser: false } : { useLoggedInUser: true }),
+      mode: 'coding-agent',
+      runtime: RuntimeConnection.forInProcess({ baseDirectory: copilotBaseDirectory }),
+      github: config.githubToken ? { token: config.githubToken, useLoggedInUser: false } : { useLoggedInUser: true },
     });
     await c.start();
 
@@ -340,130 +340,116 @@ export async function askCopilot(input: AskInput): Promise<string> {
 
   const sessionConfig: CreateSessionConfig = {
     model: selectedModel,
-    ...(selectedModel === 'auto' && input.autoTier ? { capi: { autoTier: input.autoTier } } : {}),
-    // Allow All 使用显式 approve-once，避免 SDK 的 approveAll helper 在 managed settings
-    // 开启时抛错；managedApprovalRequired 请求交回本 Session 的 permission.requested + pending RPC/UI。
-    // 人工审批模式始终返回 no-result；不通过全局修改 CopilotClient.prototype 注入行为。
-    ...((input.permissionMode ?? 'allow_all') === 'allow_all'
-      ? {
-          onPermissionRequest: async (request: PermissionRequest) =>
-            request.managedApprovalRequired === true
-              ? { kind: 'no-result' as const }
-              : { kind: 'approve-once' as const },
+    ...(selectedModel === 'auto' && input.autoTier ? { github: { capi: { autoTier: input.autoTier } } } : {}),
+    permissions: {
+      onRequest: async (request: PermissionRequest, invocation: any) => {
+        if ((input.permissionMode ?? 'allow_all') === 'allow_all') {
+          return request.managedApprovalRequired === true || invocation?.managedSettingsEnabled === true
+            ? { kind: 'no-result' as const }
+            : { kind: 'approve-once' as const };
         }
-      : { onPermissionRequest: async () => ({ kind: 'no-result' as const }) }),
-    /**
-     * 用户配置的 MCP 如果要求 OAuth，本工作台暂时没有内置 OAuth 登录流程。
-     * 不能像默认行为一样悄悄把请求丢在那里等待；明确取消，让 Agent 得到可处理的失败结果。
-     */
-    onMcpAuthRequest: async (request: McpAuthRequestParam) => {
-      input.onStatus?.(`MCP ${request.serverName} 需要登录授权，但工作台目前还不能完成 OAuth 登录。请先在 MCP 服务端完成登录，或暂时移除这个 MCP。`);
-      input.onTrajectory?.({
-        type: 'status',
-        name: 'MCP 需要登录授权',
-        status: 'failed',
-        details: {
-          requestId: request.requestId,
-          serverName: request.serverName,
-          serverUrl: redactTrajectoryValue(request.serverUrl),
-          reason: request.reason,
-        },
-      });
-      return { kind: 'cancelled' as const };
+        return { kind: 'no-result' as const };
+      },
+    },
+    mcp: {
+      onAuthRequest: async (request: McpAuthRequestParam) => {
+        input.onStatus?.(`MCP ${request.serverName} 需要登录授权，但工作台目前还不能完成 OAuth 登录。请先在 MCP 服务端完成登录，或暂时移除这个 MCP。`);
+        input.onTrajectory?.({
+          type: 'status',
+          name: 'MCP 需要登录授权',
+          status: 'failed',
+          details: {
+            requestId: request.requestId,
+            serverName: request.serverName,
+            serverUrl: redactTrajectoryValue(request.serverUrl),
+            reason: request.reason,
+          },
+        });
+        return { kind: 'cancelled' as const };
+      },
+      ...(Object.keys(mcpServers).length ? { servers: mcpServers as any } : {}),
     },
     ...(input.missionActionGate ? {
       hooks: {
-        onPreToolUse: async (toolInput: PreToolUseParam) => {
-          const argsText = (() => {
-            try { return JSON.stringify(toolInput.toolArgs ?? ''); } catch { return String(toolInput.toolArgs ?? ''); }
-          })();
-
-          if (!shouldCheckMissionAction(toolInput.toolName)) return;
-          if (missionActionReviewedExecution === currentExecution) return;
-          const decision = await input.missionActionGate?.({
-            execution: currentExecution,
-            toolName: toolInput.toolName,
-            toolArgs: toolInput.toolArgs,
-          });
-          if (!decision) return;
-          if (decision.allowed) {
-            missionActionReviewedExecution = currentExecution;
+        handlers: {
+          onPreToolUse: async (toolInput: PreToolUseParam) => {
+            if (!shouldCheckMissionAction(toolInput.toolName)) return;
+            if (missionActionReviewedExecution === currentExecution) return;
+            const decision = await input.missionActionGate?.({
+              execution: currentExecution,
+              toolName: toolInput.toolName,
+              toolArgs: toolInput.toolArgs,
+            });
+            if (!decision) return;
+            if (decision.allowed) {
+              missionActionReviewedExecution = currentExecution;
+              input.onTrajectory?.({
+                type: 'status',
+                name: 'Mission 行动检查通过',
+                status: 'completed',
+                details: {
+                  execution: currentExecution,
+                  toolName: toolInput.toolName,
+                  ...(decision.targetDeliverableId ? { targetDeliverableId: decision.targetDeliverableId } : {}),
+                },
+              });
+              return { permissionDecision: 'allow' };
+            }
             input.onTrajectory?.({
               type: 'status',
-              name: 'Mission 行动检查通过',
-              status: 'completed',
-              details: {
-                execution: currentExecution,
-                toolName: toolInput.toolName,
-                ...(decision.targetDeliverableId ? { targetDeliverableId: decision.targetDeliverableId } : {}),
-              },
+              name: 'Mission 行动被拦截',
+              status: 'info',
+              details: { execution: currentExecution, toolName: toolInput.toolName, reason: decision.reason },
             });
-            return { permissionDecision: 'allow' };
-          }
-          input.onTrajectory?.({
-            type: 'status',
-            name: 'Mission 行动被拦截',
-            status: 'info',
-            details: { execution: currentExecution, toolName: toolInput.toolName, reason: decision.reason },
-          });
-          return {
-            permissionDecision: 'deny',
-            permissionDecisionReason: decision.reason,
-            additionalContext: [
-              '这个工具动作被 Mission Action Gate 拦截。',
-              '不要重复执行同一个动作，也不要为了完成“继续调查”而随便换一个无关工具。',
-              '重新回到 Mission，选择直接服务某个尚未解决交付物、且现在确有必要的动作。',
-            ].join('\\n'),
-          };
+            return {
+              permissionDecision: 'deny',
+              permissionDecisionReason: decision.reason,
+              additionalContext: [
+                '这个工具动作被 Mission Action Gate 拦截。',
+                '不要重复执行同一个动作，也不要为了完成“继续调查”而随便换一个无关工具。',
+                '重新回到 Mission，选择直接服务某个尚未解决交付物、且现在确有必要的动作。',
+              ].join('\\n'),
+            };
+          },
         },
       },
     } : {}),
-    /**
-     * ask_user 必须由宿主提供异步 handler。
-     * SDK 的 user_input.requested 事件只有观测意义；真正让 Agent 停下来等待回答的是这个 Promise。
-     */
-    onUserInputRequest: async (request) => {
-      pendingUserInputWaits += 1;
-      startUserInputWaitTimeout();
-      try {
-        return await requestAgentUserInput(
-          investigationName,
-          input.turnId ?? '',
-          copilotSessionId,
-          {
-            question: request.question,
-            choices: request.choices ?? [],
-            allowFreeform: request.allowFreeform !== false,
-          },
-          input.onStatus,
-          input.onTrajectory,
-        );
-      } finally {
-        pendingUserInputWaits = Math.max(0, pendingUserInputWaits - 1);
-        clearUserInputWaitTimeout();
-      }
+    interaction: {
+      onUserInputRequest: async (request: any) => {
+        pendingUserInputWaits += 1;
+        startUserInputWaitTimeout();
+        try {
+          return await requestAgentUserInput(
+            investigationName,
+            input.turnId ?? '',
+            copilotSessionId,
+            {
+              question: request.question,
+              choices: request.choices ?? [],
+              allowFreeform: request.allowFreeform !== false,
+            },
+            input.onStatus,
+            input.onTrajectory,
+          );
+        } finally {
+          pendingUserInputWaits = Math.max(0, pendingUserInputWaits - 1);
+          clearUserInputWaitTimeout();
+        }
+      },
     },
     workingDirectory,
     systemMessage: {
       mode: 'append' as const,
-      // Mission 是最高优先级上下文；即使长期 Session 发生 compaction，
-    // 服务器每个 turn 都会通过 system message 重新把任务契约放在最前面。
-    content: [
-      input.missionPrompt,
-      input.systemPrompt,
-      workflowInstruction,
-    ].filter(Boolean).join('\\n\\n'),
+      content: [input.missionPrompt, input.systemPrompt, workflowInstruction].filter(Boolean).join('\\n\\n'),
     },
-    skillDirectories: isolatedPurpose ? [] : (input.skillDirectories ?? [config.skillsDir]),
-    // Capability Skills stay available for Copilot's automatic task-based selection.
-    // Only the other Workflow Skills are disabled so two routes are not mixed.
-    disabledSkills: journeyMapPurpose ? WORKFLOW_SKILL_NAMES : disabledWorkflowSkills,
-    // Local data tools are app-owned and remain constrained by Dataset Registry + DuckDB guards.
-    ...(isolatedPurpose ? {} : { tools: createLocalDataTools(path.basename(workingDirectory)) }),
-    availableTools: isolatedPurpose ? new ToolSet() : WORKBENCH_TOOLS,
-      ...(Object.keys(mcpServers).length
-      ? { mcpServers: mcpServers as NonNullable<CreateSessionConfig['mcpServers']> }
-      : {}),
+    skills: {
+      directories: isolatedPurpose ? [] : (input.skillDirectories ?? [config.skillsDir]),
+      disabledSkills: journeyMapPurpose ? WORKFLOW_SKILL_NAMES : disabledWorkflowSkills,
+    },
+    tools: {
+      ...(isolatedPurpose ? {} : { definitions: createLocalDataTools(path.basename(workingDirectory)) }),
+      availableTools: isolatedPurpose ? [] : WORKBENCH_TOOLS,
+    },
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
   };
 
