@@ -677,7 +677,7 @@ export async function askCopilot(input: AskInput): Promise<string> {
       toolName,
       mcpServerName: e.data.mcpServerName,
       mcpToolName: e.data.mcpToolName,
-      parentToolCallId: e.data.parentToolCallId,
+      parentToolCallId: (e.data as unknown as { parentToolCallId?: string }).parentToolCallId,
       arguments: e.data.arguments,
     });
     input.onTrajectory?.({
@@ -689,7 +689,7 @@ export async function askCopilot(input: AskInput): Promise<string> {
         startedAt: new Date(startedAt).toISOString(),
         ...(typeof e.data.mcpServerName === 'string' ? { mcpServerName: e.data.mcpServerName } : {}),
         ...(typeof e.data.mcpToolName === 'string' ? { mcpToolName: e.data.mcpToolName } : {}),
-        ...(typeof e.data.parentToolCallId === 'string' ? { parentToolCallId: e.data.parentToolCallId } : {}),
+        ...(typeof (e.data as unknown as { parentToolCallId?: string }).parentToolCallId === 'string' ? { parentToolCallId: (e.data as unknown as { parentToolCallId?: string }).parentToolCallId } : {}),
         ...(typeof e.agentId === 'string' ? { agentId: e.agentId } : {}),
         ...(e.data.arguments !== undefined ? { arguments: redactTrajectoryValue(e.data.arguments) } : {}),
       },
@@ -728,7 +728,7 @@ export async function askCopilot(input: AskInput): Promise<string> {
         toolCallId,
         ...(typeof e.data.model === 'string' ? { model: e.data.model } : {}),
         ...(typeof e.data.isUserRequested === 'boolean' ? { isUserRequested: e.data.isUserRequested } : {}),
-        ...(typeof e.data.parentToolCallId === 'string' ? { parentToolCallId: e.data.parentToolCallId } : {}),
+        ...(typeof (e.data as unknown as { parentToolCallId?: string }).parentToolCallId === 'string' ? { parentToolCallId: (e.data as unknown as { parentToolCallId?: string }).parentToolCallId } : {}),
         ...(resultContent !== undefined ? {
           resultPreview: redactTrajectoryValue(resultContent),
           resultLength: resultContent.length,
