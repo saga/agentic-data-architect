@@ -9,7 +9,7 @@ import { execFile as execFileCallback } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { defineTool } from '@github/copilot-sdk';
+import { defineTool } from '@microsoft/copilot-sdk';
 import * as z from 'zod';
 import { config } from '../config.js';
 import { appendContextInput } from '../investigation/workspace.js';
